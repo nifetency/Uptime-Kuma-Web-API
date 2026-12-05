@@ -24,10 +24,20 @@ class Settings(BaseSettings):
 
     ADMIN_PASSWORD: str = os.environ.get("ADMIN_PASSWORD")
 
-    # Uptime Kuma connections open at once (one per request in progress), and
-    # how long a request waits for one before answering 503.
+    # Uptime Kuma connections open at once, in use or idle (utils/kuma.py),
+    # and how long a request waits for one before answering 503.
     KUMA_MAX_CONNECTIONS: int = int(os.environ.get("KUMA_MAX_CONNECTIONS", 10))
     KUMA_CONNECTION_WAIT: float = float(os.environ.get("KUMA_CONNECTION_WAIT", 60))
+    # An idle connection is closed after this many seconds, and any connection
+    # after it has been open this long (its memory grows with every heartbeat).
+    KUMA_IDLE_TIMEOUT: float = float(os.environ.get("KUMA_IDLE_TIMEOUT", 60))
+    KUMA_CONNECTION_MAX_AGE: float = float(os.environ.get("KUMA_CONNECTION_MAX_AGE", 600))
+    # Seconds a call to Kuma waits for its answer (python-socketio's default is
+    # 60), and a login, which is slower for Kuma.
+    KUMA_CALL_TIMEOUT: float = float(os.environ.get("KUMA_CALL_TIMEOUT", 20))
+    KUMA_LOGIN_TIMEOUT: float = float(os.environ.get("KUMA_LOGIN_TIMEOUT", 60))
+    # New Kuma connections opened (connected and logged in) at once.
+    KUMA_MAX_OPENING: int = int(os.environ.get("KUMA_MAX_OPENING", 2))
 
     class Config:
         case_sensitive = True
