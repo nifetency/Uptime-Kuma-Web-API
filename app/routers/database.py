@@ -9,7 +9,7 @@ router = APIRouter(redirect_slashes=True)
 
 
 @router.get("/size", description="Get DataBase Size")
-async def get_db_size(cur_user: API = Depends(get_current_user)):
+def get_db_size(cur_user: API = Depends(get_current_user)):
     api : UptimeKumaApi = cur_user['api']
     try:
         resp = api.get_database_size()
@@ -20,7 +20,7 @@ async def get_db_size(cur_user: API = Depends(get_current_user)):
 
 
 @router.post("/shrink", description="Shrink DataBase")
-async def shrink_db(cur_user: API = Depends(get_current_user)):
+def shrink_db(cur_user: API = Depends(get_current_user)):
     api : UptimeKumaApi = cur_user['api']
     try:
         resp = api.shrink_database()

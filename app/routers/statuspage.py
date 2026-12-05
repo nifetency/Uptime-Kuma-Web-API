@@ -22,23 +22,23 @@ router = APIRouter(redirect_slashes=True)
 
 
 @router.get("", response_model=StatusPageList, description="Get all status pages")
-async def get_all_status_pages(cur_user: API = Depends(get_current_user)):
+def get_all_status_pages(cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user["api"]
-    return {"statuspages": await handle_api_exceptions(api.get_status_pages)}
+    return {"statuspages": handle_api_exceptions(api.get_status_pages)}
 
 
 @router.get("/{slug}", response_model=StatusPage, description="Get a status page")
-async def get_status_page(slug: str, cur_user: API = Depends(get_current_user)):
+def get_status_page(slug: str, cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user["api"]
-    return await handle_api_exceptions(api.get_status_page, slug)
+    return handle_api_exceptions(api.get_status_page, slug)
 
 
 @router.post("", response_model=AddStatusPageResponse, description="Add a status page")
-async def add_status_page(
+def add_status_page(
     status_page_data: AddStatusPageRequest, cur_user: API = Depends(get_current_user)
 ):
     api: UptimeKumaApi = cur_user["api"]
-    return await handle_api_exceptions(
+    return handle_api_exceptions(
         api.add_status_page, status_page_data.slug, status_page_data.title
     )
 
@@ -46,7 +46,7 @@ async def add_status_page(
 @router.post(
     "/{slug}", response_model=SaveStatusPageResponse, description="Save a status page"
 )
-async def save_status_page(
+def save_status_page(
     status_page_data: SaveStatusPageRequest,
     slug: str = Path(...),
     cur_user: API = Depends(get_current_user),
@@ -55,7 +55,7 @@ async def save_status_page(
 
     
 
-    return {"detail": await handle_api_exceptions(api.save_status_page, slug, 
+    return {"detail": handle_api_exceptions(api.save_status_page, slug, 
             title=status_page_data.title,
             description=status_page_data.description,
             theme=status_page_data.theme,
@@ -74,7 +74,7 @@ async def save_status_page(
     response_model=DeleteStatusPageResponse,
     description="Delete a status page",
 )
-async def delete_status_page(
+def delete_status_page(
     slug: str = Path(...), cur_user: API = Depends(get_current_user)
 ):
     api: UptimeKumaApi = cur_user["api"]
@@ -94,7 +94,7 @@ async def delete_status_page(
                 logging.info(f"Exception: {e}")
                 return {"detail": "success"}
 
-    return await handle_api_exceptions(delete_status_page_api, slug)
+    return handle_api_exceptions(delete_status_page_api, slug)
 
 
 @router.post(
@@ -102,14 +102,14 @@ async def delete_status_page(
     response_model=PostIncidentResponse,
     description="Post an incident to a status page",
 )
-async def post_incident(
+def post_incident(
     slug: str,
     incident_data: PostIncidentRequest,
     cur_user: API = Depends(get_current_user),
 ):
     api: UptimeKumaApi = cur_user["api"]
 
-    return await handle_api_exceptions(
+    return handle_api_exceptions(
         api.post_incident,
         slug,
         incident_data.title,
@@ -123,7 +123,7 @@ async def post_incident(
     response_model=UnpinIncidentResponse,
     description="Unpin an incident from a status page",
 )
-async def unpin_incident(slug: str, cur_user: API = Depends(get_current_user)):
+def unpin_incident(slug: str, cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user["api"]
 
-    return await handle_api_exceptions(api.unpin_incident, slug)
+    return handle_api_exceptions(api.unpin_incident, slug)

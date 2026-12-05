@@ -10,7 +10,7 @@ router = APIRouter(redirect_slashes=True)
 
 
 @router.post("/upload_backup", description="Upload a Backup")
-async def upload_backup(backup: Backup, import_handle: ImportHandleType, cur_user: API = Depends(get_current_user)):
+def upload_backup(backup: Backup, import_handle: ImportHandleType, cur_user: API = Depends(get_current_user)):
     api : UptimeKumaApi = cur_user['api']
     try :
         return api.upload_backup(backup.json(), import_handle)

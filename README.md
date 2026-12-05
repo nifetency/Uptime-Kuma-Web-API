@@ -30,6 +30,13 @@ Additional configuration variables available
 
     ACCESS_TOKEN_EXPIRATION: Minutes the access token should be valid. Defaults to 8 days.
     SECRET_KEY: A secret value to encode JWTs with
+    KUMA_MAX_CONNECTIONS: Uptime Kuma connections open at once (one per request in progress). Defaults to 10;
+        more makes Kuma slower, not faster, since each connection makes it send all monitors and heartbeats.
+    KUMA_CONNECTION_WAIT: Seconds a request waits for a free connection before answering 503. Defaults to 60.
+    WORKERS: gunicorn workers. Defaults to 1.
+    TIMEOUT: Seconds a gunicorn worker may go without a heartbeat before it is restarted. Defaults to 60.
+
+Tests: `pip install pytest && python -m pytest tests` (no Uptime Kuma needed).
 
 #### Note:
 
