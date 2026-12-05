@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import OAuth2PasswordRequestForm
 from datetime import datetime, timedelta
-from uptime_kuma_api import UptimeKumaException, UptimeKumaApi
+from uptime_kuma_api import UptimeKumaException
 
 
 from schemas.jwt import JWToken
@@ -9,7 +9,8 @@ from models.user import UserCreate, Users
 
 from config import settings
 from utils.security import create_access_token
-from utils.deps import authenticate
+from fastapi.concurrency import run_in_threadpool
+from utils.deps import authenticate, kuma_connection
 from config import logger as logging, settings
 
 
@@ -28,15 +29,18 @@ async def login_access_token(form_data : OAuth2PasswordRequestForm = Depends()):
         user.last_visit = datetime.now()
         await user.save(update_fields=["last_visit"])
 
-        logging.fatal(f"hello from {settings.KUMA_SERVER}")
-        api = UptimeKumaApi(settings.KUMA_SERVER)
-        resp = api.login(settings.KUMA_USERNAME, settings.KUMA_PASSWORD)
+        # uptime_kuma_api blocks: log in from the thread pool, within the
+        # connection limit, and close the connection (see utils/deps.py).
+        async with kuma_connection() as api:
+            resp = await run_in_threadpool(api.login, settings.KUMA_USERNAME, settings.KUMA_PASSWORD)
 
         logging.info("Logged in to UptimeKuma")
 
         access_token_expires = timedelta(minutes = settings.ACCESS_TOKEN_EXPIRE)
         response = {"access_token":create_access_token(resp["token"], access_token_expires),"token_type": "bearer"}
 
+    except HTTPException:  # Kuma busy or unreachable
+        raise
     except UptimeKumaException as e :
         logging.info(e)
         raise HTTPException(400, {"message": "Incorrect Kuma credentials"})

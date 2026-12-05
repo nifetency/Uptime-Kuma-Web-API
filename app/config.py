@@ -24,6 +24,11 @@ class Settings(BaseSettings):
 
     ADMIN_PASSWORD: str = os.environ.get("ADMIN_PASSWORD")
 
+    # Uptime Kuma connections open at once (one per request in progress), and
+    # how long a request waits for one before answering 503.
+    KUMA_MAX_CONNECTIONS: int = int(os.environ.get("KUMA_MAX_CONNECTIONS", 10))
+    KUMA_CONNECTION_WAIT: float = float(os.environ.get("KUMA_CONNECTION_WAIT", 60))
+
     class Config:
         case_sensitive = True
         env_file = ".env"

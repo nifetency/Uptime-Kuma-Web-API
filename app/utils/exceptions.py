@@ -2,16 +2,13 @@ from typing import Any, Callable
 from fastapi import HTTPException
 from config import logger as logging
 from uptime_kuma_api import UptimeKumaException
-import asyncio
 
 
-async def handle_api_exceptions(func: Callable[..., Any], *args, **kwargs) -> Any:
+def handle_api_exceptions(func: Callable[..., Any], *args, **kwargs) -> Any:
+    # Synchronous: the routes that call it are plain def functions, which
+    # FastAPI runs in its thread pool (see utils/deps.py).
     try:
-        if asyncio.iscoroutinefunction(func):
-            result = await func(*args, **kwargs)
-        else:
-            result = func(*args, **kwargs)
-        return result
+        return func(*args, **kwargs)
     except UptimeKumaException as e:
         logging.error(e)
         raise HTTPException(status_code=400, detail=str(e))

@@ -12,7 +12,7 @@ from config import logger as logging
 router = APIRouter(redirect_slashes=True)
 
 @router.get("", description="Get all Maintenances")
-async def get_maintenances(cur_user: API = Depends(get_current_user)):
+def get_maintenances(cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
     try :
         return {"maintenances":  api.get_maintenances()}
@@ -22,7 +22,7 @@ async def get_maintenances(cur_user: API = Depends(get_current_user)):
 
 
 @router.get("/{maintenance_id}", description="Get Maintenance By ID")
-async def get_maintenance(maintenance_id:int=Path(...) , cur_user: API = Depends(get_current_user)):
+def get_maintenance(maintenance_id:int=Path(...) , cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
  
     if maintenance_id :
@@ -42,7 +42,7 @@ async def get_maintenance(maintenance_id:int=Path(...) , cur_user: API = Depends
 
 
 @router.post("", description="Create a Maintenance")
-async def create_maintenance(maintenance: Maintenance,cur_user: API = Depends(get_current_user)):
+def create_maintenance(maintenance: Maintenance,cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
     try:
         resp = api.add_maintenance(**maintenance.dict())
@@ -58,7 +58,7 @@ async def create_maintenance(maintenance: Maintenance,cur_user: API = Depends(ge
 
 
 @router.patch("/{maintenance_id}", description="Update a specific Maintenance")
-async def update_maintenance(maintenance: MaintenanceUpdate,maintenance_id:int=Path(...) ,cur_user: API = Depends(get_current_user)):
+def update_maintenance(maintenance: MaintenanceUpdate,maintenance_id:int=Path(...) ,cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
     try:
         resp = api.edit_maintenance(id_=maintenance_id, **maintenance.dict(exclude_unset=True))
@@ -77,7 +77,7 @@ async def update_maintenance(maintenance: MaintenanceUpdate,maintenance_id:int=P
 
 
 @router.delete("/{maintenance_id}", description="Delete a specific Maintenance")
-async def delete_maintenance(maintenance_id:int=Path(...) ,cur_user: API = Depends(get_current_user)):
+def delete_maintenance(maintenance_id:int=Path(...) ,cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
     try:
         # kinda dumb the api doesnt check if th id exists he just sends an event
@@ -94,7 +94,7 @@ async def delete_maintenance(maintenance_id:int=Path(...) ,cur_user: API = Depen
 
 
 @router.post("/{maintenance_id}/pause", description="Pause a specific maintenance")
-async def pause_maintenance(maintenance_id:int=Path(...) ,cur_user: API = Depends(get_current_user)):
+def pause_maintenance(maintenance_id:int=Path(...) ,cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
     try:
         resp = api.pause_maintenance(maintenance_id)
@@ -110,7 +110,7 @@ async def pause_maintenance(maintenance_id:int=Path(...) ,cur_user: API = Depend
 
 
 @router.post("/{maintenance_id}/resume", description="Resume a specific maintenance")
-async def resume_maintenance(maintenance_id:int=Path(...) ,cur_user: API = Depends(get_current_user)):
+def resume_maintenance(maintenance_id:int=Path(...) ,cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
     try:
         resp = api.resume_maintenance(maintenance_id)
@@ -124,7 +124,7 @@ async def resume_maintenance(maintenance_id:int=Path(...) ,cur_user: API = Depen
     return resp
 
 @router.get("/{maintenance_id}/monitors", description="Get monitors to a maintenance.")
-async def add_monitor_maintenance(maintenance_id:int=Path(...),cur_user: API = Depends(get_current_user))-> List[MonitorMaintenance]:
+def add_monitor_maintenance(maintenance_id:int=Path(...),cur_user: API = Depends(get_current_user))-> List[MonitorMaintenance]:
     api: UptimeKumaApi = cur_user['api']
     try:
         monitors = api.get_monitor_maintenance(maintenance_id)
@@ -138,7 +138,7 @@ async def add_monitor_maintenance(maintenance_id:int=Path(...),cur_user: API = D
     return monitors
 
 @router.post("/{maintenance_id}/monitors", description="Adds monitors to a maintenance.")
-async def add_monitor_maintenance(monitors: List[MonitorMaintenance], maintenance_id:int=Path(...),cur_user: API = Depends(get_current_user)):
+def add_monitor_maintenance(monitors: List[MonitorMaintenance], maintenance_id:int=Path(...),cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
     try:
         mns = [m.dict() for m in monitors]

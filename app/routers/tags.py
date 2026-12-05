@@ -14,7 +14,7 @@ from config import logger as logging
 router = APIRouter(redirect_slashes=True)
 
 @router.post("", description="Add a tag by name and color")
-async def add_tags(tag:Tag, cur_user: API = Depends(get_current_user)):
+def add_tags(tag:Tag, cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
     try:
         resp = api.add_tag(**tag.dict())
@@ -28,7 +28,7 @@ async def add_tags(tag:Tag, cur_user: API = Depends(get_current_user)):
     return resp
 
 @router.get("", description="Get all tags")
-async def get_tags(cur_user: API = Depends(get_current_user))-> Dict[str, List[Dict]]:
+def get_tags(cur_user: API = Depends(get_current_user))-> Dict[str, List[Dict]]:
     api: UptimeKumaApi = cur_user['api']
     try :
         return {"tags": api.get_tags()}
@@ -37,7 +37,7 @@ async def get_tags(cur_user: API = Depends(get_current_user))-> Dict[str, List[D
         raise HTTPException(500, str(e))
 
 @router.get("/{tag_id}", description="Get a Tag By ID")
-async def get_tag(tag_id: int=Path(...), cur_user: API = Depends(get_current_user)):
+def get_tag(tag_id: int=Path(...), cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
     try:
         tag = api.get_tag(tag_id)
@@ -52,7 +52,7 @@ async def get_tag(tag_id: int=Path(...), cur_user: API = Depends(get_current_use
 
 
 @router.delete("/{tag_id}", description="Delete a specific Tag By ID")
-async def delete_tag(tag_id:int=Path(...) , cur_user: API = Depends(get_current_user)):
+def delete_tag(tag_id:int=Path(...) , cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
     try:
         # kinda dumb the api doesnt check if th id exists he just sends an event

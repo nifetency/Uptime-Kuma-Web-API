@@ -9,7 +9,7 @@ router = APIRouter(redirect_slashes=True)
 
 
 @router.get("", description="Informations")
-async def get_info(cur_user: API = Depends(get_current_user)):
+def get_info(cur_user: API = Depends(get_current_user)):
     api : UptimeKumaApi = cur_user['api']
     try:
         return api.info()
