@@ -30,9 +30,14 @@ Additional configuration variables available
 
     ACCESS_TOKEN_EXPIRATION: Minutes the access token should be valid. Defaults to 8 days.
     SECRET_KEY: A secret value to encode JWTs with
-    KUMA_MAX_CONNECTIONS: Uptime Kuma connections open at once (one per request in progress). Defaults to 10;
-        more makes Kuma slower, not faster, since each connection makes it send all monitors and heartbeats.
+    KUMA_MAX_CONNECTIONS: Uptime Kuma connections open at once, in use or idle. Connections stay open, logged in,
+        and are shared between requests. Defaults to 10; more makes Kuma slower, not faster.
     KUMA_CONNECTION_WAIT: Seconds a request waits for a free connection before answering 503. Defaults to 60.
+    KUMA_MAX_OPENING: New connections opened (connected and logged in) at once. Defaults to 2.
+    KUMA_IDLE_TIMEOUT: Seconds an idle connection is kept. Defaults to 60.
+    KUMA_CONNECTION_MAX_AGE: Seconds a connection is kept at most (its memory grows with every heartbeat). Defaults to 600.
+    KUMA_CALL_TIMEOUT: Seconds a call to Kuma waits for its answer. Defaults to 20.
+    KUMA_LOGIN_TIMEOUT: Seconds a login to Kuma waits for its answer (then 504). Defaults to 60.
     WORKERS: gunicorn workers. Defaults to 1.
     TIMEOUT: Seconds a gunicorn worker may go without a heartbeat before it is restarted. Defaults to 60.
 

@@ -1,13 +1,13 @@
-"""The API stays up while Uptime Kuma calls are slow.
+"""Uptime Kuma connections: shared between requests, and the API stays up while
+Kuma is slow.
 
-uptime_kuma_api blocks while it waits for Kuma. When the routes were async,
-that stalled the event loop: gunicorn's heartbeat stopped and the worker was
-killed under load (a beats request per monitored app). These tests run the app
-in uvicorn with a fake, slow Kuma client and check that:
+These tests run the app in uvicorn with a fake, slow Kuma client and check
+that:
 
 - slow Kuma calls run side by side and don't hold up other requests,
-- each request's Kuma connection is closed afterwards,
-- no more than KUMA_MAX_CONNECTIONS connections are open at once.
+- connections stay open, logged in, and later requests reuse them,
+- no more than KUMA_MAX_CONNECTIONS are open at once,
+- broken, failed and expired connections are closed, not reused.
 
 Run from the repository root: python -m pytest tests
 """
@@ -17,6 +17,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -24,30 +25,66 @@ import pytest
 
 os.environ.setdefault("SECRET_KEY", "test-secret")
 os.environ["KUMA_MAX_CONNECTIONS"] = "3"
+os.environ["KUMA_MAX_OPENING"] = "2"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
 import uvicorn  # noqa: E402
 
 KUMA_CALL = 0.5  # seconds each fake Kuma call blocks
+BROKEN = 998  # monitor id whose call drops the connection
+FAILS = 999  # monitor id whose call fails unexpectedly
+
+
+class FakeSio:
+    def __init__(self):
+        self.connected = True
+        self.reconnection = True
+        self.timeouts = []
+        self.login_timeouts = []
+
+    def call(self, event, data=None, namespace=None, timeout=60):
+        if event == "loginByToken":
+            self.login_timeouts.append(timeout)
+            return FakeKuma.login(data)
+        self.timeouts.append(timeout)
+        return {}
 
 
 class FakeKuma:
     lock = threading.Lock()
-    open = 0
-    most_open = 0
-    connected = 0
-    disconnected = 0
+    open = most_open = connected = disconnected = logins = 0
+    logging_in = most_logging_in = 0
+
+    @classmethod
+    def login(cls, token):
+        """Kuma's loginByToken. Token "slow" never gets an answer in time;
+        "slowish" takes a while, so logins overlap."""
+        from socketio.exceptions import TimeoutError as KumaTimeout
+
+        if token == "slow":
+            raise KumaTimeout()
+        with cls.lock:
+            cls.logins += 1
+            cls.logging_in += 1
+            cls.most_logging_in = max(cls.most_logging_in, cls.logging_in)
+        time.sleep(0.3 if token == "slowish" else 0.05)
+        with cls.lock:
+            cls.logging_in -= 1
+        return {"ok": True}
 
     def __init__(self, url):
+        self.sio = FakeSio()
         with FakeKuma.lock:
             FakeKuma.open += 1
             FakeKuma.connected += 1
             FakeKuma.most_open = max(FakeKuma.most_open, FakeKuma.open)
 
-    def login_by_token(self, token):
-        time.sleep(0.05)
-
     def get_monitor_beats(self, monitor_id, hours):
+        if monitor_id == BROKEN:
+            self.sio.connected = False
+            raise ConnectionError("connection lost")
+        if monitor_id == FAILS:
+            raise TimeoutError("no answer")
         time.sleep(KUMA_CALL)  # blocks, like the real client
         return [{"monitor_id": monitor_id, "status": 1}]
 
@@ -56,16 +93,12 @@ class FakeKuma:
             FakeKuma.open -= 1
             FakeKuma.disconnected += 1
 
-    @classmethod
-    def reset(cls):
-        cls.open = cls.most_open = cls.connected = cls.disconnected = 0
-
 
 @pytest.fixture(scope="module")
 def server():
-    import utils.deps as deps
+    import utils.kuma as kuma
 
-    deps.UptimeKumaApi = FakeKuma
+    kuma.UptimeKumaApi = FakeKuma
     from main import app
     from utils.security import create_access_token
 
@@ -81,64 +114,199 @@ def server():
         if srv.started:
             break
         time.sleep(0.05)
-    token = create_access_token("kuma-token")
-    if isinstance(token, bytes):  # PyJWT 1.x
-        token = token.decode()
+
+    def token(sub):
+        tok = create_access_token(sub)
+        return tok.decode() if isinstance(tok, bytes) else tok  # PyJWT 1.x
+
     yield f"http://127.0.0.1:{port}", token
     srv.should_exit = True
     t.join(5)
+
+
+@pytest.fixture
+def pool(server):
+    """The app's pool, emptied, with the fake's counters reset."""
+    import utils.kuma as kuma
+
+    p = kuma.pool
+    for cs in p.idle.values():
+        for c in cs:
+            c.api.disconnect()
+    p.open -= sum(len(cs) for cs in p.idle.values())
+    p.idle.clear()
+    p.opened = p.reused = 0
+    p.idle_timeout, p.max_age = 60, 600
+    FakeKuma.open = FakeKuma.most_open = FakeKuma.connected = FakeKuma.disconnected = FakeKuma.logins = 0
+    FakeKuma.logging_in = FakeKuma.most_logging_in = 0
+    yield p
+    p.idle_timeout, p.max_age = 60, 600
 
 
 def get(url, token=None):
     req = urllib.request.Request(url, headers={"X-Forwarded-Proto": "https"})
     if token:
         req.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return resp.status, json.loads(resp.read() or b"null")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, json.loads(resp.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return e.code, None
 
 
-def test_slow_kuma_calls_run_side_by_side_and_close(server):
+def beats(base, token, ids, workers):
+    with ThreadPoolExecutor(workers) as p:
+        return list(p.map(lambda i: get(f"{base}/monitors/{i}/beats", token), ids))
+
+
+def settle(cond, timeout=2.0):
+    """A connection goes back to the pool (or is closed) just after the
+    response is sent: wait for it."""
+    end = time.monotonic() + timeout
+    while not cond() and time.monotonic() < end:
+        time.sleep(0.02)
+    return cond()
+
+
+def test_slow_kuma_calls_run_side_by_side(server, pool):
     base, token = server
-    FakeKuma.reset()
     start = time.monotonic()
-    with ThreadPoolExecutor(3) as pool:
-        results = list(pool.map(lambda i: get(f"{base}/monitors/{i}/beats", token), range(1, 4)))
+    results = beats(base, token("kuma-token"), range(1, 4), 3)
     took = time.monotonic() - start
 
     assert [s for s, _ in results] == [200, 200, 200]
     assert results[1][1] == {"monitor_beats": [{"monitor_id": 2, "status": 1}]}
     # Side by side: about one call's time, not three.
     assert took < 2 * KUMA_CALL, took
-    assert FakeKuma.connected == FakeKuma.disconnected == 3
-    assert FakeKuma.open == 0
 
 
-def test_other_requests_are_answered_while_kuma_is_slow(server):
+def test_connections_are_kept_and_reused(server, pool):
     base, token = server
-    FakeKuma.reset()
-    with ThreadPoolExecutor(4) as pool:
-        busy = [pool.submit(get, f"{base}/monitors/{i}/beats", token) for i in range(1, 4)]
+    tok = token("kuma-token")
+    beats(base, tok, range(1, 4), 3)
+    assert FakeKuma.connected == FakeKuma.logins == 3
+    assert FakeKuma.disconnected == 0 and pool.open == 3
+
+    # Later requests take the open connections: no new connection or login.
+    results = beats(base, tok, range(1, 13), 3)
+    assert all(s == 200 for s, _ in results)
+    assert FakeKuma.connected == FakeKuma.logins == 3
+    assert pool.reused == 12 and pool.open == 3
+
+
+def test_other_requests_are_answered_while_kuma_is_slow(server, pool):
+    base, token = server
+    tok = token("kuma-token")
+    assert get(f"{base}/openapi.json")[0] == 200  # built on first use
+    with ThreadPoolExecutor(4) as ex:
+        busy = [ex.submit(get, f"{base}/monitors/{i}/beats", tok) for i in range(1, 4)]
         time.sleep(0.15)  # the beats requests are now waiting on Kuma
         start = time.monotonic()
-        req = urllib.request.Request(f"{base}/openapi.json", headers={"X-Forwarded-Proto": "https"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            assert resp.status == 200
+        status, _ = get(f"{base}/openapi.json")
+        assert status == 200
         # The event loop is free: answered well before the Kuma calls end.
         assert time.monotonic() - start < KUMA_CALL / 2
         for f in busy:
             assert f.result()[0] == 200
 
 
-def test_connections_are_capped(server):
+def test_connections_are_capped(server, pool):
     base, token = server
-    FakeKuma.reset()
     start = time.monotonic()
-    with ThreadPoolExecutor(9) as pool:
-        results = list(pool.map(lambda i: get(f"{base}/monitors/{i}/beats", token), range(1, 10)))
+    results = beats(base, token("kuma-token"), range(1, 10), 9)
     took = time.monotonic() - start
 
     assert all(s == 200 for s, _ in results)
     # KUMA_MAX_CONNECTIONS=3: never more than 3 open; 9 requests take 3 rounds.
-    assert FakeKuma.most_open == 3
+    assert FakeKuma.most_open == 3 and FakeKuma.connected == 3
     assert took >= 3 * KUMA_CALL
-    assert FakeKuma.connected == FakeKuma.disconnected == 9
+
+
+def test_broken_and_failed_connections_are_closed(server, pool):
+    base, token = server
+    tok = token("kuma-token")
+    assert get(f"{base}/monitors/{BROKEN}/beats", tok)[0] == 500
+    assert get(f"{base}/monitors/{FAILS}/beats", tok)[0] == 500
+    # Neither connection went back to the pool.
+    assert settle(lambda: FakeKuma.disconnected == 2)
+    assert FakeKuma.connected == 2 and pool.open == 0 and not pool.idle
+
+    # A connection Kuma dropped while idle is replaced.
+    assert get(f"{base}/monitors/1/beats", tok)[0] == 200
+    assert settle(lambda: pool.idle)
+    next(iter(pool.idle.values()))[0].api.sio.connected = False
+    assert get(f"{base}/monitors/1/beats", tok)[0] == 200
+    assert FakeKuma.connected == 4 and pool.reused == 0
+    assert settle(lambda: FakeKuma.disconnected == 3) and pool.open == 1
+
+
+def test_idle_and_old_connections_are_closed(server, pool):
+    base, token = server
+    tok = token("kuma-token")
+    pool.idle_timeout = 0.3
+    assert get(f"{base}/monitors/1/beats", tok)[0] == 200
+    time.sleep(0.4)
+    assert get(f"{base}/monitors/1/beats", tok)[0] == 200
+    assert FakeKuma.connected == 2 and pool.reused == 0
+    assert settle(lambda: FakeKuma.disconnected == 1)
+
+    # Open longer than max_age: the idle one is not taken, and the new one is
+    # closed when it comes back, though it was busy all along.
+    pool.idle_timeout, pool.max_age = 60, 0.2
+    assert get(f"{base}/monitors/1/beats", tok)[0] == 200
+    assert FakeKuma.connected == 3
+    assert settle(lambda: FakeKuma.disconnected == 3) and pool.open == 0
+
+
+def test_idle_connections_make_room_for_other_tokens(server, pool):
+    base, token = server
+    beats(base, token("token-a"), range(1, 4), 3)
+    assert pool.open == 3
+    # Another Kuma token: its connections replace token-a's idle ones.
+    results = beats(base, token("token-b"), range(1, 3), 2)
+    assert all(s == 200 for s, _ in results)
+    assert settle(lambda: len(pool.idle.get("token-b", [])) == 2)
+    assert FakeKuma.most_open == 3 and pool.open == 3
+    assert len(pool.idle["token-a"]) == 1
+
+
+def test_connections_do_not_reconnect_and_calls_time_out(server, pool):
+    """A socket python-socketio reconnects by itself is not logged in, and a
+    call on a dropped socket would wait 60 s for an answer."""
+    from config import settings
+
+    base, token = server
+    assert get(f"{base}/monitors/1/beats", token("kuma-token"))[0] == 200
+    assert settle(lambda: pool.idle)
+    api = next(iter(pool.idle.values()))[0].api
+    assert api.sio.reconnection is False
+    api.sio.call("getMonitorBeats", {})
+    api.sio.call("getMonitorBeats", {}, timeout=5)
+    assert api.sio.timeouts == [settings.KUMA_CALL_TIMEOUT, 5]
+
+
+def test_logins_have_their_own_time_limit(server, pool):
+    from config import settings
+
+    base, token = server
+    assert get(f"{base}/monitors/1/beats", token("kuma-token"))[0] == 200
+    assert settle(lambda: pool.idle)
+    api = next(iter(pool.idle.values()))[0].api
+    assert api.sio.login_timeouts == [settings.KUMA_LOGIN_TIMEOUT]
+    assert settings.KUMA_LOGIN_TIMEOUT > settings.KUMA_CALL_TIMEOUT
+
+
+def test_a_login_kuma_does_not_answer_is_a_504(server, pool):
+    base, token = server
+    assert get(f"{base}/monitors/1/beats", token("slow"))[0] == 504
+    assert settle(lambda: FakeKuma.disconnected == 1)
+    assert pool.open == 0 and not pool.idle
+
+
+def test_new_connections_open_two_at_a_time(server, pool):
+    """A burst on a cold pool: KUMA_MAX_OPENING=2 logins at once, not 3."""
+    base, token = server
+    results = beats(base, token("slowish"), range(1, 4), 3)
+    assert all(s == 200 for s, _ in results)
+    assert FakeKuma.most_logging_in == 2
+    assert FakeKuma.most_open <= 3

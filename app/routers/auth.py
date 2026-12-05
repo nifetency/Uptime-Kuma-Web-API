@@ -10,7 +10,8 @@ from models.user import UserCreate, Users
 from config import settings
 from utils.security import create_access_token
 from fastapi.concurrency import run_in_threadpool
-from utils.deps import authenticate, kuma_connection
+from utils.deps import authenticate
+from utils import kuma
 from config import logger as logging, settings
 
 
@@ -30,9 +31,9 @@ async def login_access_token(form_data : OAuth2PasswordRequestForm = Depends()):
         await user.save(update_fields=["last_visit"])
 
         # uptime_kuma_api blocks: log in from the thread pool, within the
-        # connection limit, and close the connection (see utils/deps.py).
-        async with kuma_connection() as api:
-            resp = await run_in_threadpool(api.login, settings.KUMA_USERNAME, settings.KUMA_PASSWORD)
+        # connection limit, on a connection of its own (see utils/kuma.py).
+        async with kuma.pool.one_off() as api:
+            resp = await run_in_threadpool(kuma.login, api, settings.KUMA_USERNAME, settings.KUMA_PASSWORD)
 
         logging.info("Logged in to UptimeKuma")
 

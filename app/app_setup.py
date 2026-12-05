@@ -5,6 +5,7 @@ from tortoise import Tortoise
 
 from config import settings as app_settings
 from utils.admin import check_admin
+from utils import kuma
 
 async def initialize_app(app: FastAPI):
     await setup_database()
@@ -15,6 +16,7 @@ async def initialize_app(app: FastAPI):
 
     @app.on_event("shutdown")
     async def shutdown_event():
+        await kuma.pool.close_all()
         await Tortoise.close_connections()
 
 async def setup_database():
