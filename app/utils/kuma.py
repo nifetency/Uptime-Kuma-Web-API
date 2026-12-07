@@ -20,6 +20,24 @@ request waiting to open a connection takes an idle one instead if one comes
 back first. Logins have their own, longer limit (KUMA_LOGIN_TIMEOUT), and one
 that runs out answers 504.
 
+After Kuma fails, new connections wait before opening (backoff). Kuma drops
+sockets and stops answering when it is overloaded, and every replacement
+connection made it send its whole monitor list and heartbeats again, which
+loaded it further: on 7 December 2026 the API went from 12 logins a minute to
+over 200, Kuma's CPU sat at 97 % and its write-ahead log grew to 536 MB until
+both were restarted. Now each failure in a row (a connection dropped, a request
+that ended in a server error, a connect or login that failed) doubles the wait
+before the next new connection, from KUMA_RECONNECT_BACKOFF up to
+KUMA_RECONNECT_BACKOFF_MAX seconds. Idle connections that still work are used
+meanwhile. A request that needs a new one waits out a short backoff (up to
+_BACKOFF_SLEEP_MAX seconds) and otherwise answers 503 with Retry-After at once:
+nife gives up after 15 s, and a request that slept most of that only to log in
+and hang up helped nobody. A client hanging up on a slow request counts as a
+failure: its connection is closed (its call may still be running), so each
+hang-up cost Kuma another login, and that was the loop. Each request that
+succeeds takes one failure off, so the backoff ends once Kuma answers more
+requests than it fails.
+
 A connection is closed rather than reused when:
 - it is no longer connected (Kuma drops sockets under load; they are not
   reconnected, see _settle_in),
@@ -37,6 +55,8 @@ thread from the requests that hold one.
 """
 import asyncio
 import logging as std_logging
+import math
+import random
 import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
@@ -178,6 +198,10 @@ def _call(api, event, data, timeout):
     return r
 
 
+# Longest a request sleeps for the backoff before it answers 503 instead.
+_BACKOFF_SLEEP_MAX = 2.0
+
+
 def _timed_out(what: str) -> HTTPException:
     return HTTPException(504, {"error": f"Uptime Kuma did not answer the {what} in time, try again"})
 
@@ -207,7 +231,8 @@ def _disconnect(api) -> None:
 
 
 class KumaPool:
-    def __init__(self, max_open: int, wait: float, idle_timeout: float, max_age: float, max_opening: int = 2):
+    def __init__(self, max_open: int, wait: float, idle_timeout: float, max_age: float, max_opening: int = 2,
+                 backoff: float = 1.0, backoff_max: float = 30.0):
         self.max_open = max_open
         self.max_opening = max(1, min(max_opening, max_open))
         self.wait = wait
@@ -218,6 +243,11 @@ class KumaPool:
         self._slots: Optional[asyncio.Semaphore] = None
         self._opening: Optional[asyncio.Semaphore] = None
         self._reaper: Optional[asyncio.Task] = None
+        # backoff after Kuma fails (see the module docstring)
+        self.backoff = backoff
+        self.backoff_max = backoff_max
+        self.failures = 0  # in a row
+        self.not_before = 0.0  # monotonic time before which nothing new opens
         # counters, for tests and logs
         self.opened = 0
         self.reused = 0
@@ -261,6 +291,7 @@ class KumaPool:
         await self._acquire()
         conn = None
         try:
+            await self._wait_out_backoff()
             conn = await self._connect()
             yield conn.api
         finally:
@@ -286,18 +317,55 @@ class KumaPool:
             raise HTTPException(503, {"error": "Uptime Kuma is busy, try again"})
         try:
             conn = await self._take_idle(token)
+            if conn is None:
+                await self._wait_out_backoff()
+                conn = await self._take_idle(token)  # one may have come back meanwhile
             if conn is not None:
                 self.reused += 1
                 return conn
             conn = await self._connect()
             try:
                 await run_in_threadpool(login_by_token, conn.api, token)
-            except BaseException:
+            except BaseException as e:
                 await self._close([conn])
+                if _is_kuma_trouble(e):
+                    self._failed("login")
                 raise
             return conn
         finally:
             self._opening.release()
+
+    # ------------------------------------------------------------ backoff
+
+    def _failed(self, what: str) -> None:
+        """Kuma failed: hold back new connections for longer each time."""
+        self.failures += 1
+        if self.backoff <= 0:
+            return
+        delay = min(self.backoff_max, self.backoff * 2 ** min(self.failures - 1, 30))
+        delay *= random.uniform(1.0, 1.25)  # so workers don't come back in step
+        self.not_before = max(self.not_before, time.monotonic() + delay)
+        logging.warning(f"Kuma {what} failed ({self.failures} in a row): "
+                        f"no new connection for {delay:.1f} s")
+
+    def _succeeded(self) -> None:
+        """Kuma answered: one failure fewer; the backoff ends at none."""
+        if not self.failures:
+            return
+        self.failures -= 1
+        if not self.failures:
+            logging.info("Kuma answering again: new connections may open")
+            self.not_before = 0.0
+
+    async def _wait_out_backoff(self) -> None:
+        """Waits until new connections may open; 503 if that is too long."""
+        delay = self.not_before - time.monotonic()
+        if delay <= 0:
+            return
+        if delay > min(self.wait, _BACKOFF_SLEEP_MAX):
+            raise HTTPException(503, {"error": "Uptime Kuma is recovering, try again"},
+                                headers={"Retry-After": str(math.ceil(delay))})
+        await asyncio.sleep(delay)
 
     async def _acquire(self) -> None:
         if self._slots is None:  # made in the worker's event loop
@@ -319,12 +387,19 @@ class KumaPool:
         now = time.monotonic()
         stale = []
         found = None
+        dropped = False
         while conns:
             c = conns.pop()
-            if not self._expired(c, now) and _connected(c.api):
+            if self._expired(c, now):
+                stale.append(c)
+                continue
+            if _connected(c.api):
                 found = c
                 break
+            dropped = True
             stale.append(c)
+        if dropped:
+            self._failed("connection (dropped while idle)")
         if not conns:
             self.idle.pop(token, None)
         if stale:
@@ -355,9 +430,14 @@ class KumaPool:
         except UptimeKumaException as e:
             self.open -= 1
             logging.fatal(e)
+            self._failed("connect")
             raise HTTPException(502, {"error": str(e)})
+        except asyncio.CancelledError:
+            self.open -= 1
+            raise
         except BaseException:
             self.open -= 1
+            self._failed("connect")
             raise
         _settle_in(api)
         self.opened += 1
@@ -367,7 +447,12 @@ class KumaPool:
         """Synchronous, so a cancelled request can't stop halfway: a broken
         connection is closed in the background."""
         now = time.monotonic()
-        if reusable and now - c.opened < self.max_age and _connected(c.api):
+        connected = _connected(c.api)
+        if reusable and connected:
+            self._succeeded()
+        else:
+            self._failed("request" if connected else "connection (dropped)")
+        if reusable and now - c.opened < self.max_age and connected:
             c.used = now
             self.idle.setdefault(token, []).append(c)
         else:
@@ -402,10 +487,20 @@ class KumaPool:
             self.sweep()
 
 
+def _is_kuma_trouble(e: BaseException) -> bool:
+    """Whether a failed login means Kuma is in trouble, not that the token
+    was wrong (UptimeKumaException) or the request was cancelled."""
+    if isinstance(e, HTTPException):
+        return e.status_code >= 500
+    return not isinstance(e, (UptimeKumaException, asyncio.CancelledError))
+
+
 pool = KumaPool(
     max_open=settings.KUMA_MAX_CONNECTIONS,
     wait=settings.KUMA_CONNECTION_WAIT,
     idle_timeout=settings.KUMA_IDLE_TIMEOUT,
     max_age=settings.KUMA_CONNECTION_MAX_AGE,
     max_opening=settings.KUMA_MAX_OPENING,
+    backoff=settings.KUMA_RECONNECT_BACKOFF,
+    backoff_max=settings.KUMA_RECONNECT_BACKOFF_MAX,
 )

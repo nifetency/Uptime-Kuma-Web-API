@@ -151,10 +151,14 @@ def pool(server):
     p.idle.clear()
     p.opened = p.reused = 0
     p.idle_timeout, p.max_age = 60, 600
+    # No backoff unless a test asks for it: several break connections on purpose.
+    p.backoff, p.backoff_max, p.failures, p.not_before = 0, 30, 0, 0.0
     FakeKuma.open = FakeKuma.most_open = FakeKuma.connected = FakeKuma.disconnected = FakeKuma.logins = 0
     FakeKuma.logging_in = FakeKuma.most_logging_in = 0
+    wait = p.wait
     yield p
-    p.idle_timeout, p.max_age = 60, 600
+    p.idle_timeout, p.max_age, p.wait = 60, 600, wait
+    p.backoff, p.failures, p.not_before = 0, 0, 0.0
 
 
 def get(url, token=None):
@@ -398,3 +402,78 @@ def test_clients_that_hang_up_do_not_take_slots_with_them(server, pool):
     start = time.monotonic()
     assert get(f"{base}/monitors/1/beats", tok)[0] == 200
     assert time.monotonic() - start < 2 * KUMA_CALL
+
+
+def test_new_connections_back_off_after_kuma_fails(server, pool):
+    """A dropped connection holds back the next new one; a success ends it."""
+    base, token = server
+    tok = token("kuma-token")
+    pool.backoff = 0.4
+    assert get(f"{base}/monitors/{BROKEN}/beats", tok)[0] == 500
+    assert settle(lambda: pool.failures == 1)
+
+    start = time.monotonic()
+    assert get(f"{base}/monitors/1/beats", tok)[0] == 200
+    assert time.monotonic() - start >= 0.4 + KUMA_CALL
+    assert settle(lambda: pool.failures == 0) and pool.not_before == 0
+
+
+def test_each_success_takes_one_failure_off(pool):
+    pool.backoff = 1
+    for _ in range(3):
+        pool._failed("test")
+    pool._succeeded()
+    assert pool.failures == 2 and pool.not_before > 0
+    pool._succeeded()
+    pool._succeeded()
+    assert pool.failures == 0 and pool.not_before == 0
+
+
+def test_backoff_doubles_up_to_its_maximum(pool):
+    pool.backoff, pool.backoff_max = 1, 3
+    for n, most in ((1, 1), (2, 2), (3, 3), (4, 3)):
+        before = time.monotonic()
+        pool.not_before = 0.0
+        pool._failed("test")
+        delay = pool.not_before - before
+        assert pool.failures == n
+        assert most <= delay <= most * 1.25 + 0.05, (n, delay)
+
+
+def test_a_long_backoff_answers_503_without_opening_a_connection(server, pool):
+    base, token = server
+    tok = token("kuma-token")
+    pool.backoff = 5  # more than a request sleeps for (2 s)
+    pool._failed("test")
+    req = urllib.request.Request(f"{base}/monitors/1/beats",
+                                 headers={"X-Forwarded-Proto": "https", "Authorization": f"Bearer {tok}"})
+    start = time.monotonic()
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req, timeout=10)
+    assert e.value.code == 503
+    assert 5 <= int(e.value.headers["Retry-After"]) <= 7
+    assert time.monotonic() - start < 0.5  # at once, not after waiting
+    assert FakeKuma.connected == FakeKuma.logins == 0
+
+
+def test_working_idle_connections_serve_during_backoff(server, pool):
+    base, token = server
+    tok = token("kuma-token")
+    assert get(f"{base}/monitors/1/beats", tok)[0] == 200
+    assert settle(lambda: pool.idle)
+    pool.backoff = 5
+    pool._failed("test")
+    assert get(f"{base}/monitors/1/beats", tok)[0] == 200
+    assert FakeKuma.connected == 1 and pool.reused == 1
+    assert settle(lambda: pool.failures == 0)
+
+
+def test_a_wrong_token_is_not_kuma_trouble():
+    from fastapi import HTTPException
+    from uptime_kuma_api import UptimeKumaException
+    import utils.kuma as kuma
+
+    assert not kuma._is_kuma_trouble(UptimeKumaException("Invalid token"))
+    assert kuma._is_kuma_trouble(HTTPException(504))
+    assert not kuma._is_kuma_trouble(HTTPException(401))
+    assert kuma._is_kuma_trouble(ConnectionError())
