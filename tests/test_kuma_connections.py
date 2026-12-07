@@ -283,9 +283,9 @@ def test_idle_connections_make_room_for_other_tokens(server, pool):
     # Another Kuma token: its connections replace token-a's idle ones.
     results = beats(base, token("token-b"), range(1, 3), 2)
     assert all(s == 200 for s, _ in results)
-    assert settle(lambda: len(pool.idle.get("token-b", [])) == 2)
+    assert settle(lambda: len(pool.idle.get("token:token-b", [])) == 2)
     assert FakeKuma.most_open == 3 and pool.open == 3
-    assert len(pool.idle["token-a"]) == 1
+    assert len(pool.idle["token:token-a"]) == 1
 
 
 def test_connections_do_not_reconnect_and_calls_time_out(server, pool):
@@ -477,3 +477,40 @@ def test_a_wrong_token_is_not_kuma_trouble():
     assert kuma._is_kuma_trouble(HTTPException(504))
     assert not kuma._is_kuma_trouble(HTTPException(401))
     assert kuma._is_kuma_trouble(ConnectionError())
+
+
+def kuma_jwt(username, h="hash-1", nonce=0):
+    """A token shaped like Uptime Kuma's (header.payload.signature)."""
+    import base64
+
+    def part(d):
+        return base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
+
+    return f"{part({'alg': 'HS256'})}.{part({'username': username, 'h': h, 'iat': nonce})}.sig{nonce}"
+
+
+def test_pool_key_is_the_kuma_user():
+    import utils.kuma as kuma
+
+    assert kuma.pool_key(kuma_jwt("admin", nonce=1)) == kuma.pool_key(kuma_jwt("admin", nonce=2))
+    assert kuma.pool_key(kuma_jwt("admin")) != kuma.pool_key(kuma_jwt("other"))
+    assert kuma.pool_key(kuma_jwt("admin", h="old")) != kuma.pool_key(kuma_jwt("admin", h="new"))
+    assert kuma.pool_key("not-a-jwt") == "token:not-a-jwt"
+    assert kuma.pool_key("a.!!!.c").startswith("token:")
+
+
+def test_tokens_of_the_same_user_share_connections(server, pool):
+    """nife and express-backend each keep a token of their own: taking turns
+    must not log in again each time (7 December: 16-31 logins a minute)."""
+    base, token = server
+    nife, express = token(kuma_jwt("admin", nonce=1)), token(kuma_jwt("admin", nonce=2))
+    for _ in range(4):
+        assert get(f"{base}/monitors/1/beats", nife)[0] == 200
+        assert get(f"{base}/monitors/1/beats", express)[0] == 200
+    assert FakeKuma.connected == FakeKuma.logins == 1
+    assert pool.reused == 7
+
+    # Another user, or a token from before a password change, logs in itself.
+    assert get(f"{base}/monitors/1/beats", token(kuma_jwt("other")))[0] == 200
+    assert get(f"{base}/monitors/1/beats", token(kuma_jwt("admin", h="old-password")))[0] == 200
+    assert FakeKuma.logins == 3
