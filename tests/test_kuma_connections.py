@@ -73,7 +73,10 @@ class FakeKuma:
         return {"ok": True}
 
     def __init__(self, url):
+        from uptime_kuma_api import Event
+
         self.sio = FakeSio()
+        self._event_data = {e: None for e in Event}  # Kuma never pushes any
         with FakeKuma.lock:
             FakeKuma.open += 1
             FakeKuma.connected += 1
@@ -87,6 +90,17 @@ class FakeKuma:
             raise TimeoutError("no answer")
         time.sleep(KUMA_CALL)  # blocks, like the real client
         return [{"monitor_id": monitor_id, "status": 1}]
+
+    # The library's own wait, which never gives up; _settle_in replaces it.
+    from uptime_kuma_api import UptimeKumaApi as _Real
+    _get_event_data = _Real._get_event_data
+    del _Real
+
+    def get_monitors(self):
+        """Like the library: waits for the monitor list Kuma pushes."""
+        from uptime_kuma_api import Event
+
+        return self._get_event_data(Event.MONITOR_LIST)
 
     def disconnect(self):
         with FakeKuma.lock:
@@ -310,3 +324,23 @@ def test_new_connections_open_two_at_a_time(server, pool):
     assert all(s == 200 for s, _ in results)
     assert FakeKuma.most_logging_in == 2
     assert FakeKuma.most_open <= 3
+
+
+def test_waits_kuma_never_answers_give_back_their_slots(server, pool, monkeypatch):
+    """The outage: get_monitors waited forever for a monitor list Kuma never
+    sent, each such request kept its connection slot, and once all
+    KUMA_MAX_CONNECTIONS were held every request got 503 until a restart."""
+    from config import settings
+
+    monkeypatch.setattr(settings, "KUMA_CALL_TIMEOUT", 0.3)
+    base, token = server
+    tok = token("kuma-token")
+    start = time.monotonic()
+    with ThreadPoolExecutor(3) as ex:
+        results = list(ex.map(lambda _: get(f"{base}/monitors", tok), range(3)))
+    assert [s for s, _ in results] == [500, 500, 500]
+    assert time.monotonic() - start < 2, "the waits did not give up"
+    # The stuck connections are closed, not kept: the slots are free again.
+    assert settle(lambda: FakeKuma.disconnected == 3)
+    assert pool.open == 0 and not pool.idle
+    assert get(f"{base}/monitors/1/beats", tok)[0] == 200
