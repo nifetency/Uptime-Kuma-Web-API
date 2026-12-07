@@ -38,12 +38,13 @@ thread from the requests that hold one.
 import asyncio
 import time
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from typing import Dict, List, Optional
 
 from fastapi import HTTPException
 from fastapi.concurrency import run_in_threadpool
 from socketio.exceptions import TimeoutError as KumaTimeout
-from uptime_kuma_api import UptimeKumaApi, UptimeKumaException
+from uptime_kuma_api import Event, UptimeKumaApi, UptimeKumaException
 
 from config import settings, logger as logging
 
@@ -71,6 +72,8 @@ def _settle_in(api) -> None:
     - Calls give up after KUMA_CALL_TIMEOUT seconds rather than
       python-socketio's 60: a call on a socket that was dropped mid-way never
       gets an answer, and would hold its connection slot until then.
+    - So do waits for data Kuma pushes (_bounded_event_data), which the
+      library would otherwise wait for forever.
     """
     sio = getattr(api, "sio", None)
     if sio is None:
@@ -82,6 +85,51 @@ def _settle_in(api) -> None:
         return call(event, data, namespace=namespace, timeout=timeout or settings.KUMA_CALL_TIMEOUT)
 
     sio.call = call_with_timeout
+    if isinstance(getattr(api, "_event_data", None), dict):
+        api._get_event_data = _bounded_event_data(api)
+
+
+# Events Kuma only sends when the user has monitors (as in uptime_kuma_api).
+_MONITOR_EVENTS = {Event.AVG_PING, Event.UPTIME, Event.HEARTBEAT_LIST,
+                   Event.IMPORTANT_HEARTBEAT_LIST, Event.CERT_INFO, Event.HEARTBEAT}
+
+
+class KumaEventTimeout(KumaTimeout):
+    """Kuma did not send an event the client was waiting for."""
+
+
+def _bounded_event_data(api):
+    """uptime_kuma_api's _get_event_data, but it gives up.
+
+    get_monitors, get_monitor, uptime, avg_ping, info and cert_info don't ask
+    Kuma anything: they wait for data Kuma pushes after login (the monitor
+    list, uptimes, ...). The library waits for it with no time limit, so when
+    the push never comes (Kuma dropped the socket, or didn't send that event)
+    the request's thread waits forever and keeps its connection slot. Once all
+    KUMA_MAX_CONNECTIONS slots were held that way, every request, logins
+    included, got 503 "Uptime Kuma is busy" until the API was restarted.
+
+    Here the wait stops after KUMA_CALL_TIMEOUT seconds, or as soon as the
+    socket is closed, with KumaEventTimeout. The route answers 5xx, so the
+    connection is closed instead of reused, and its slot is free again.
+    """
+    def get_event_data(event):
+        data = api._event_data
+        deadline = time.monotonic() + settings.KUMA_CALL_TIMEOUT
+        while data[event] is None:
+            # do not wait for events that are not sent
+            if data.get(Event.MONITOR_LIST) == {} and event in _MONITOR_EVENTS:
+                return []
+            if not _connected(api):
+                raise KumaEventTimeout(f"Uptime Kuma closed the connection before sending {event}")
+            if time.monotonic() >= deadline:
+                raise KumaEventTimeout(
+                    f"Uptime Kuma did not send {event} within {settings.KUMA_CALL_TIMEOUT:g} s")
+            time.sleep(0.01)
+        time.sleep(0.05)  # wait for multiple messages
+        return deepcopy(data[event])
+
+    return get_event_data
 
 
 def _call(api, event, data, timeout):
