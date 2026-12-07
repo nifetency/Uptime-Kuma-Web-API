@@ -6,8 +6,16 @@ uptime and average ping of every monitor. With one connection per request,
 nife's beat refresh (a request per monitored app) made Kuma do that 127 times
 in a row, and requests waited seconds for it.
 
-So connections stay open after a request, logged in, and the next request with
-the same Kuma token takes one instead of opening its own. Each connection
+So connections stay open after a request, logged in, and the next request for
+the same Kuma user takes one instead of opening its own. Connections are shared
+by Kuma user, not by token (pool_key): nife and express-backend each log in and
+keep their own token, and with connections kept per token, KUMA_MAX_CONNECTIONS
+(2 in production) made them take turns. Each request from one evicted the
+other's idle connection and logged in again: 16 to 31 logins a minute in
+bursts on 7 December, after the backoff below was deployed (eviction isn't a
+Kuma failure, so it didn't back off). Kuma's tokens name the user and carry a
+hash of their password (h); tokens from before a password change don't share
+with newer ones, and are checked by Kuma when they open their own connection. Each connection
 serves one request at a time (uptime_kuma_api keeps its state on the
 connection), and at most KUMA_MAX_CONNECTIONS are open at once, in use or idle.
 Kuma pushes changes (monitor list, heartbeats) to every connection of the user,
@@ -54,6 +62,8 @@ own bookkeeping runs on the event loop, where waiting for a connection takes no
 thread from the requests that hold one.
 """
 import asyncio
+import base64
+import json
 import logging as std_logging
 import math
 import random
@@ -223,6 +233,25 @@ def login_by_token(api, token: str) -> dict:
         raise _timed_out("login")
 
 
+def pool_key(token: str) -> str:
+    """Which connections a Kuma token may use: those of the same Kuma user
+    and password hash (the "username" and "h" of Kuma's JWT).
+
+    The token is not verified here: it reached us inside the API's own JWT,
+    which get_current_user verified, and the API put it there after Kuma
+    issued it. A token that isn't a Kuma JWT keeps connections of its own.
+    """
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        user = claims["username"]
+        if not isinstance(user, str) or not user:
+            raise ValueError
+        return f"user:{user}:{claims.get('h', '')}"
+    except Exception:
+        return f"token:{token}"
+
+
 def _disconnect(api) -> None:
     try:
         api.disconnect()
@@ -239,7 +268,7 @@ class KumaPool:
         self.idle_timeout = idle_timeout
         self.max_age = max_age
         self.open = 0  # connections open, in use or idle
-        self.idle: Dict[str, List[_Conn]] = {}  # by token, most recently used last
+        self.idle: Dict[str, List[_Conn]] = {}  # by pool_key, most recently used last
         self._slots: Optional[asyncio.Semaphore] = None
         self._opening: Optional[asyncio.Semaphore] = None
         self._reaper: Optional[asyncio.Task] = None
@@ -256,14 +285,16 @@ class KumaPool:
 
     @asynccontextmanager
     async def session(self, token: str):
-        """A connection logged in with token: an idle one if there is one."""
+        """A connection logged in as token's Kuma user: an idle one if there
+        is one (see pool_key)."""
+        key = pool_key(token)
         await self._acquire()
         conn = None
         reusable = False
         try:
-            conn = await self._take_idle(token)
+            conn = await self._take_idle(key)
             if conn is None:
-                conn = await self._open_for(token)
+                conn = await self._open_for(key, token)
             else:
                 self.reused += 1
             try:
@@ -281,7 +312,7 @@ class KumaPool:
             # until it got a 503, until the API was restarted.
             try:
                 if conn is not None:
-                    self._give_back(token, conn, reusable)
+                    self._give_back(key, conn, reusable)
             finally:
                 self._slots.release()
 
@@ -308,7 +339,7 @@ class KumaPool:
 
     # ------------------------------------------------------------ internals
 
-    async def _open_for(self, token: str) -> _Conn:
+    async def _open_for(self, key: str, token: str) -> _Conn:
         """A new connection logged in with token, opened at most max_opening
         at a time; or an idle one that came back while this one waited."""
         try:
@@ -316,10 +347,10 @@ class KumaPool:
         except asyncio.TimeoutError:
             raise HTTPException(503, {"error": "Uptime Kuma is busy, try again"})
         try:
-            conn = await self._take_idle(token)
+            conn = await self._take_idle(key)
             if conn is None:
                 await self._wait_out_backoff()
-                conn = await self._take_idle(token)  # one may have come back meanwhile
+                conn = await self._take_idle(key)  # one may have come back meanwhile
             if conn is not None:
                 self.reused += 1
                 return conn
@@ -381,9 +412,9 @@ class KumaPool:
     def _expired(self, c: _Conn, now: float) -> bool:
         return now - c.used >= self.idle_timeout or now - c.opened >= self.max_age
 
-    async def _take_idle(self, token: str) -> Optional[_Conn]:
-        """An idle connection for token that is still good; drops bad ones."""
-        conns = self.idle.get(token, [])
+    async def _take_idle(self, key: str) -> Optional[_Conn]:
+        """An idle connection for key that is still good; drops bad ones."""
+        conns = self.idle.get(key, [])
         now = time.monotonic()
         stale = []
         found = None
@@ -401,7 +432,7 @@ class KumaPool:
         if dropped:
             self._failed("connection (dropped while idle)")
         if not conns:
-            self.idle.pop(token, None)
+            self.idle.pop(key, None)
         if stale:
             await self._close(stale)
         return found
@@ -443,7 +474,7 @@ class KumaPool:
         self.opened += 1
         return _Conn(api)
 
-    def _give_back(self, token: str, c: _Conn, reusable: bool) -> None:
+    def _give_back(self, key: str, c: _Conn, reusable: bool) -> None:
         """Synchronous, so a cancelled request can't stop halfway: a broken
         connection is closed in the background."""
         now = time.monotonic()
@@ -454,7 +485,7 @@ class KumaPool:
             self._failed("request" if connected else "connection (dropped)")
         if reusable and now - c.opened < self.max_age and connected:
             c.used = now
-            self.idle.setdefault(token, []).append(c)
+            self.idle.setdefault(key, []).append(c)
         else:
             self._close_later([c])
 
