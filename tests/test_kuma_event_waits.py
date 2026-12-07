@@ -133,3 +133,57 @@ def test_clients_without_event_data_are_left_alone():
     api = Other()
     kuma._settle_in(api)
     assert api._get_event_data(Event.MONITOR_LIST) == "own"
+
+
+class FakeEio:
+    """engine.io's client as far as _connected looks: its state and the
+    reader and writer threads."""
+    def __init__(self):
+        self.state = "connected"
+        self.stop_writer = threading.Event()
+        self.write_loop_task = threading.Thread(target=self.stop_writer.wait, daemon=True)
+        self.read_loop_task = threading.Thread(target=threading.Event().wait, daemon=True)
+        self.write_loop_task.start()
+        self.read_loop_task.start()
+
+
+def test_a_connection_whose_writer_stopped_is_not_reused():
+    """Kuma went quiet: engine.io's writer gave up ("packet queue is empty,
+    aborting") while sio.connected still said True, so the pool handed the
+    connection out again and every call on it timed out."""
+    from utils.kuma import _connected
+
+    api = real_api()
+    api.sio.eio = FakeEio()
+    assert _connected(api)
+
+    api.sio.eio.stop_writer.set()  # the writer thread ends
+    api.sio.eio.write_loop_task.join(1)
+    assert api.sio.connected is True  # still says so
+    assert not _connected(api)
+
+
+def test_a_connection_engine_io_marked_disconnected_is_not_reused():
+    from utils.kuma import _connected
+
+    api = real_api()
+    api.sio.eio = FakeEio()
+    api.sio.eio.state = "disconnected"
+    assert not _connected(api)
+
+
+def test_call_timeouts_say_which_call():
+    """python-socketio's TimeoutError has no message: routes logged blank
+    CRITICAL lines."""
+    import utils.kuma as kuma
+    from socketio.exceptions import TimeoutError as KumaTimeout
+
+    class SilentSio(FakeSio):
+        def call(self, event, data=None, namespace=None, timeout=60):
+            raise KumaTimeout()
+
+    api = UptimeKumaApi.__new__(UptimeKumaApi)
+    api.sio = SilentSio()
+    kuma._settle_in(api)
+    with pytest.raises(KumaTimeout, match=f"did not answer getMonitorBeats within {TIMEOUT:g} s"):
+        api.sio.call("getMonitorBeats", (1, 1))
