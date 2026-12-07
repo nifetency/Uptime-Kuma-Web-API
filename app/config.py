@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     KUMA_LOGIN_TIMEOUT: float = float(os.environ.get("KUMA_LOGIN_TIMEOUT", 60))
     # New Kuma connections opened (connected and logged in) at once.
     KUMA_MAX_OPENING: int = int(os.environ.get("KUMA_MAX_OPENING", 2))
+    # After Kuma fails (a connection drops, a call or login times out), new
+    # connections wait this many seconds, doubling with each failure in a row
+    # up to the maximum; a request that succeeds starts it over.
+    KUMA_RECONNECT_BACKOFF: float = float(os.environ.get("KUMA_RECONNECT_BACKOFF", 1))
+    KUMA_RECONNECT_BACKOFF_MAX: float = float(os.environ.get("KUMA_RECONNECT_BACKOFF_MAX", 30))
 
     class Config:
         case_sensitive = True
