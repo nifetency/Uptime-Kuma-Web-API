@@ -346,6 +346,32 @@ def test_waits_kuma_never_answers_give_back_their_slots(server, pool, monkeypatc
     assert get(f"{base}/monitors/1/beats", tok)[0] == 200
 
 
+def test_batch_beats_answer_from_pushed_data_without_calling_kuma(server, pool):
+    from datetime import datetime, timedelta, timezone
+
+    base, token = server
+    tok = token("kuma-token")
+    assert get(f"{base}/monitors/1/beats", tok)[0] == 200
+    assert settle(lambda: pool.idle)
+    api = next(iter(pool.idle.values()))[0].api
+    recent = (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    api._event_data.update({
+        "monitorList": {"1": {"id": 1}, "2": {"id": 2}},
+        "heartbeatList": [{"id": "1", "data": [{"status": 1, "time": recent}], "bool": True},
+                          {"id": "2", "data": [], "bool": True}],
+    })
+    calls = len(api.sio.timeouts)
+
+    status, body = get(f"{base}/monitors/beats?hours=1", tok)
+    assert status == 200, body
+    assert body["monitor_beats"]["1"][0]["time"] == recent
+    assert body["monitor_beats"]["2"] == [] and body["partial"] == [] and body["not_found"] == []
+    assert len(api.sio.timeouts) == calls  # nothing asked of Kuma
+    assert pool.reused == 1
+
+    assert get(f"{base}/monitors/beats?ids=1,x", tok)[0] == 422
+
+
 def test_clients_that_hang_up_do_not_take_slots_with_them(server, pool):
     """The second outage: nife gives up on a request after 15 s, before a
     slow Kuma call's 20 s. The request is cancelled when the client hangs up,

@@ -1,13 +1,46 @@
-from fastapi import APIRouter, Depends, HTTPException, Path
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from uptime_kuma_api import UptimeKumaApi, UptimeKumaException
 
 from schemas.monitor import Monitor, MonitorUpdate, MonitorTag
 from schemas.api import API
+from utils.beats import recent_beats
 from utils.deps import get_current_user
+from utils.kuma import KumaTimeout
 from config import logger as logging
 
 
 router = APIRouter(redirect_slashes=True)
+
+
+# Declared before /{monitor_id}, which would otherwise take "beats" as an id.
+@router.get("/beats", description=(
+    "Recent beats of many monitors in one request, from the beats Uptime Kuma "
+    "already pushed to the connection: no call to Kuma. ids: comma-separated "
+    "monitor ids, all monitors when left out. Monitors listed in `partial` "
+    "have a window longer than the history Kuma sent; ask "
+    "/monitors/{id}/beats for those."))
+def monitors_beats(hours: float = Query(1, gt=0), ids: Optional[str] = None,
+                   cur_user: API = Depends(get_current_user)):
+    try:
+        wanted = None if ids is None else {int(i) for i in ids.split(",") if i.strip()}
+    except ValueError:
+        raise HTTPException(422, {"message": "ids must be comma-separated monitor ids"})
+    try:
+        beats, partial, unknown = recent_beats(cur_user['api'], hours, wanted)
+    except KumaTimeout as e:
+        logging.fatal(e)
+        raise HTTPException(504, {"error": "Uptime Kuma did not send the monitor list in time, try again"})
+    except Exception as e:
+        logging.fatal(e)
+        raise HTTPException(500, str(e))
+    return {
+        "monitor_beats": {str(mid): b for mid, b in beats.items()},
+        "partial": partial,
+        "not_found": unknown,
+    }
+
 
 @router.get("", description="Get all Monitors")
 def get_monitors(cur_user: API = Depends(get_current_user)):
