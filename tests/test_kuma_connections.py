@@ -344,3 +344,31 @@ def test_waits_kuma_never_answers_give_back_their_slots(server, pool, monkeypatc
     assert settle(lambda: FakeKuma.disconnected == 3)
     assert pool.open == 0 and not pool.idle
     assert get(f"{base}/monitors/1/beats", tok)[0] == 200
+
+
+def test_clients_that_hang_up_do_not_take_slots_with_them(server, pool):
+    """The second outage: nife gives up on a request after 15 s, before a
+    slow Kuma call's 20 s. The request is cancelled when the client hangs up,
+    and the cancellation landed while its connection was being closed, so its
+    slot was never given back. After KUMA_MAX_CONNECTIONS of them, every
+    request waited for a slot until it got a 503."""
+    base, token = server
+    tok = token("kuma-token")
+
+    def hang_up(i):
+        req = urllib.request.Request(f"{base}/monitors/{i}/beats", headers={
+            "X-Forwarded-Proto": "https", "Authorization": f"Bearer {tok}"})
+        try:
+            urllib.request.urlopen(req, timeout=KUMA_CALL / 5)  # gives up mid-call
+        except Exception:
+            pass
+
+    for _ in range(2):  # more hang-ups than the pool has slots (3)
+        with ThreadPoolExecutor(3) as ex:
+            list(ex.map(hang_up, range(1, 4)))
+        time.sleep(KUMA_CALL + 0.2)  # the calls end; the requests are cancelled
+
+    assert settle(lambda: pool._slots._value == 3), pool._slots._value
+    start = time.monotonic()
+    assert get(f"{base}/monitors/1/beats", tok)[0] == 200
+    assert time.monotonic() - start < 2 * KUMA_CALL
