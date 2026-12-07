@@ -36,6 +36,7 @@ own bookkeeping runs on the event loop, where waiting for a connection takes no
 thread from the requests that hold one.
 """
 import asyncio
+import logging as std_logging
 import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
@@ -48,6 +49,14 @@ from uptime_kuma_api import Event, UptimeKumaApi, UptimeKumaException
 
 from config import settings, logger as logging
 
+# engine.io says why a connection ended ("Server has stopped communicating",
+# "WebSocket connection was closed") only as warnings, which it hides by
+# default. Log them with the API's own handlers, so they have timestamps.
+_eio_logger = std_logging.getLogger("engineio.client")
+_eio_logger.setLevel(std_logging.WARNING)
+_eio_logger.handlers = logging.handlers
+_eio_logger.propagate = False
+
 
 class _Conn:
     __slots__ = ("api", "opened", "used")
@@ -58,8 +67,28 @@ class _Conn:
 
 
 def _connected(api) -> bool:
+    """Whether a connection can still be used.
+
+    sio.connected stays True for up to 45 s after Kuma goes quiet: engine.io
+    only notices when its read times out (ping interval + ping timeout). Its
+    writer gives up on its own ("packet queue is empty, aborting"), and from
+    then on every call is queued, never sent, and times out. So the
+    engine.io state and both of its threads must be alive too.
+    """
     sio = getattr(api, "sio", None)
-    return sio is None or bool(getattr(sio, "connected", True))
+    if sio is None:
+        return True
+    if not getattr(sio, "connected", True):
+        return False
+    eio = getattr(sio, "eio", None)
+    if eio is None:
+        return True
+    if getattr(eio, "state", "connected") != "connected":
+        return False
+    for task in (getattr(eio, "write_loop_task", None), getattr(eio, "read_loop_task", None)):
+        if task is not None and hasattr(task, "is_alive") and not task.is_alive():
+            return False
+    return True
 
 
 def _settle_in(api) -> None:
@@ -82,7 +111,14 @@ def _settle_in(api) -> None:
     call = sio.call
 
     def call_with_timeout(event, data=None, namespace=None, timeout=None):
-        return call(event, data, namespace=namespace, timeout=timeout or settings.KUMA_CALL_TIMEOUT)
+        timeout = timeout or settings.KUMA_CALL_TIMEOUT
+        try:
+            return call(event, data, namespace=namespace, timeout=timeout)
+        except KumaTimeout as e:
+            if str(e):
+                raise
+            # python-socketio's has no message: routes logged a blank line.
+            raise KumaTimeout(f"Uptime Kuma did not answer {event} within {timeout:g} s") from None
 
     sio.call = call_with_timeout
     if isinstance(getattr(api, "_event_data", None), dict):
