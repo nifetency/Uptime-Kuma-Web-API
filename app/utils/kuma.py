@@ -207,9 +207,17 @@ class KumaPool:
                 reusable = e.status_code < 500
                 raise
         finally:
-            if conn is not None:
-                await self._give_back(token, conn, reusable)
-            self._slots.release()
+            # No await from here on: when the client disconnects, the request
+            # is cancelled (BaseHTTPMiddleware), and a cancelled await here
+            # skipped the release. nife gives up after 15 s, before a Kuma
+            # call's 20 s, so each slow call lost a slot, and after
+            # KUMA_MAX_CONNECTIONS of them every request waited for a slot
+            # until it got a 503, until the API was restarted.
+            try:
+                if conn is not None:
+                    self._give_back(token, conn, reusable)
+            finally:
+                self._slots.release()
 
     @asynccontextmanager
     async def one_off(self):
@@ -220,9 +228,11 @@ class KumaPool:
             conn = await self._connect()
             yield conn.api
         finally:
-            if conn is not None:
-                await self._close([conn])
-            self._slots.release()
+            try:
+                if conn is not None:
+                    self._close_later([conn])  # not awaited: see session()
+            finally:
+                self._slots.release()
 
     async def close_all(self) -> None:
         conns = [c for cs in self.idle.values() for c in cs]
@@ -317,13 +327,15 @@ class KumaPool:
         self.opened += 1
         return _Conn(api)
 
-    async def _give_back(self, token: str, c: _Conn, reusable: bool) -> None:
+    def _give_back(self, token: str, c: _Conn, reusable: bool) -> None:
+        """Synchronous, so a cancelled request can't stop halfway: a broken
+        connection is closed in the background."""
         now = time.monotonic()
         if reusable and now - c.opened < self.max_age and _connected(c.api):
             c.used = now
             self.idle.setdefault(token, []).append(c)
         else:
-            await self._close([c])
+            self._close_later([c])
 
     async def _close(self, conns: List[_Conn]) -> None:
         self.open -= len(conns)
