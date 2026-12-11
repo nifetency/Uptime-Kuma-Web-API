@@ -457,7 +457,9 @@ class KumaPool:
         try:
             if victim:
                 await run_in_threadpool(_disconnect, victim[1].api)
-            api = await run_in_threadpool(UptimeKumaApi, settings.KUMA_SERVER)
+            # timeout: uptime_kuma_api 1.x passes its own (10 s by default) to
+            # every call, which would override KUMA_CALL_TIMEOUT.
+            api = await run_in_threadpool(UptimeKumaApi, settings.KUMA_SERVER, timeout=settings.KUMA_CALL_TIMEOUT)
         except UptimeKumaException as e:
             self.open -= 1
             logging.fatal(e)

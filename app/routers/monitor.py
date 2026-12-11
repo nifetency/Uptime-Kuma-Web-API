@@ -128,6 +128,20 @@ def get_monitor(monitor_id:int=Path(...) , cur_user: API = Depends(get_current_u
 TIMEOUT_SINCE = "1.23.0"
 
 
+def beat_compat(b: dict) -> dict:
+    """A beat as before uptime_kuma_api 1.0, whose callers read `status` as a
+    bool: true when up (as /monitors/beats has it). 1.0 made it 0 down, 1 up,
+    2 pending, 3 maintenance; that is in `status_code`."""
+    code = b.get("status")
+    code = getattr(code, "value", code)
+    if isinstance(code, bool):
+        code = int(code)
+    out = {**b, "status": code == 1, "status_code": code}
+    if "important" in b:
+        out["important"] = bool(getattr(b["important"], "value", b["important"]))
+    return out
+
+
 def supports_timeout(api) -> bool:
     try:
         return parse_version(str(api.version)) >= parse_version(TIMEOUT_SINCE)
@@ -139,12 +153,12 @@ def supports_timeout(api) -> bool:
 def create_monitor(monitor: Monitor,cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
     data = monitor.dict()
-    # add_monitor has no timeout argument: it is set by an edit right after.
-    timeout = data.pop("timeout", None)
+    # uptime_kuma_api sends the timeout only to Kuma 1.23+, which has it.
+    # Left out, it is its default (48 s), as Kuma's own is interval x 0.8.
+    if data.get("timeout") is None:
+        data.pop("timeout", None)
     try:
         resp = api.add_monitor(**data)
-        if timeout and supports_timeout(api) and resp.get("monitorID"):
-            api.edit_monitor(id_=resp["monitorID"], timeout=timeout)
     except TypeError as e:
         logging.error(e)
         raise HTTPException(422, str(e) )
@@ -234,7 +248,7 @@ def monitor_beats(monitor_id:int=Path(...), hours:float=1 , cur_user: API = Depe
             raise HTTPException(500, str(e))
 
         if monitor :
-            return {"monitor_beats": monitor }
+            return {"monitor_beats": [beat_compat(b) for b in monitor]}
         
         raise HTTPException(404, {"message": "Monitor not found !"})
 
