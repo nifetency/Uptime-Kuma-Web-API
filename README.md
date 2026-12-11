@@ -38,6 +38,10 @@ Additional configuration variables available
     KUMA_CONNECTION_MAX_AGE: Seconds a connection is kept at most (its memory grows with every heartbeat). Defaults to 600.
     KUMA_CALL_TIMEOUT: Seconds a call to Kuma waits for its answer. Defaults to 20.
     KUMA_LOGIN_TIMEOUT: Seconds a login to Kuma waits for its answer (then 504). Defaults to 60.
+    TRACEROUTE_INTERVAL: Seconds before a monitor's host is traced again (GET /monitors/traceroutes). Defaults to 300; 0 turns traceroutes off.
+    TRACEROUTE_CONCURRENCY: Traceroutes run at once. Defaults to 4.
+    TRACEROUTE_MAX_HOPS: Hops traced at most. Defaults to 30.
+    TRACEROUTE_WAIT: Seconds to wait for each hop's answer. Defaults to 2.
     WORKERS: gunicorn workers. Defaults to 1.
     TIMEOUT: Seconds a gunicorn worker may go without a heartbeat before it is restarted. Defaults to 60.
 
@@ -130,6 +134,15 @@ The API provides comprehensive endpoint documentation through interactive Swagge
 - `GET /monitors/` - List all monitors
 - `POST /monitors/` - Create a new monitor
 - `GET /status-page` - Get status page information
+- `GET /monitors/beats` - Recent beats of every monitor in one request
+- `GET /monitors/traceroutes` - The latest traceroute from this Kuma's network to each monitor's host
+- `GET /monitors/{id}/traceroute?fresh=true` - Trace one monitor's host now
+
+### Traceroutes
+
+A monitor's checks run from where its Uptime Kuma runs, and so does this API. `GET /monitors/traceroutes` gives, for each monitor with a host (HTTP and keyword monitors' URL host; ping, port, DNS and database monitors' hostname), the latest traceroute from here: each hop's address, round trip and loss, whether it reached the host, and `problem_hop`, the first hop that didn't answer or was more than three times slower than the one before it (and over 50 ms). Silent hops after the last answering one aren't counted, since many hosts drop traceroute probes and still serve.
+
+Traces run in the background, so poll it: each call starts a new trace of every host whose last one is older than `TRACEROUTE_INTERVAL`, and a host never traced yet is `pending` until a later call. Nothing is traced while nobody asks. Results are kept in memory. The image installs `traceroute`, whose UDP probes need no privileges.
 
 For a complete list of endpoints, refer to the Swagger documentation or the endpoint images above.
 

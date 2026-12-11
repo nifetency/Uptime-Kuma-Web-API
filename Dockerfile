@@ -41,6 +41,9 @@ RUN addgroup -S appgroup && adduser -S appuser -G appgroup -s /bin/sh
 # Permissions are preserved when copying from builder
 COPY --from=builder --chown=appuser:appgroup /app /app
 
+# traceroute for GET /monitors/traceroutes (UDP probes: works as appuser)
+RUN apk add --no-cache traceroute
+
 # Create /db directory to prevent permission issues
 RUN mkdir /db && \
     chown appuser:appgroup /db
