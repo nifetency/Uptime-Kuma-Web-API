@@ -1,13 +1,15 @@
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
-from uptime_kuma_api import UptimeKumaApi, UptimeKumaException
+from uptime_kuma_api import Event, UptimeKumaApi, UptimeKumaException
 
 from schemas.monitor import Monitor, MonitorUpdate, MonitorTag
 from schemas.api import API
 from utils.beats import recent_beats
 from utils.deps import get_current_user
 from utils.kuma import KumaTimeout
+from utils.traceroute import monitor_host, tracer
+from config import settings
 from config import logger as logging
 
 
@@ -39,6 +41,55 @@ def monitors_beats(hours: float = Query(1, gt=0), ids: Optional[str] = None,
         "monitor_beats": {str(mid): b for mid, b in beats.items()},
         "partial": partial,
         "not_found": unknown,
+    }
+
+
+def _monitor_list(api) -> dict:
+    """Kuma's pushed monitor list (id -> monitor), with no call to Kuma."""
+    api._get_event_data(Event.MONITOR_LIST)  # waits for it, up to KUMA_CALL_TIMEOUT
+    return {int(k): v for k, v in (api._event_data.get(Event.MONITOR_LIST) or {}).items()}
+
+
+def _trace_entry(mid: int, monitor: dict, host: Optional[str]) -> dict:
+    entry = {"monitor_id": mid, "name": monitor.get("name"), "host": host}
+    if host is None:
+        entry["status"] = "no_host"
+        return entry
+    latest = tracer.latest(host)
+    entry["status"] = "running" if tracer.running(host) else ("done" if latest else "pending")
+    entry["trace"] = latest
+    return entry
+
+
+@router.get("/traceroutes", description=(
+    "The latest traceroute from this Kuma's network to each monitor's host. "
+    "Hosts whose trace is older than TRACEROUTE_INTERVAL (or never traced) are "
+    "traced again in the background, so poll it: the first answer has status "
+    "`pending` for them. ids: comma-separated monitor ids, all monitors when "
+    "left out. Monitors without a host (push, group) have status `no_host`."))
+def monitors_traceroutes(ids: Optional[str] = None, cur_user: API = Depends(get_current_user)):
+    try:
+        wanted = None if ids is None else {int(i) for i in ids.split(",") if i.strip()}
+    except ValueError:
+        raise HTTPException(422, {"message": "ids must be comma-separated monitor ids"})
+    try:
+        monitors = _monitor_list(cur_user['api'])
+    except KumaTimeout as e:
+        logging.fatal(e)
+        raise HTTPException(504, {"error": "Uptime Kuma did not send the monitor list in time, try again"})
+    hosts = {mid: monitor_host(m) for mid, m in monitors.items()}
+    if wanted is None:
+        tracer.forget_except(h for h in hosts.values() if h)
+        chosen = sorted(monitors)
+    else:
+        chosen = sorted(wanted & set(monitors))
+    started = tracer.refresh(hosts[mid] for mid in chosen if hosts[mid] and monitors[mid].get("active", True))
+    return {
+        "enabled": settings.TRACEROUTE_INTERVAL > 0,
+        "interval_s": settings.TRACEROUTE_INTERVAL,
+        "started": len(started),
+        "traceroutes": [_trace_entry(mid, monitors[mid], hosts[mid]) for mid in chosen],
+        "not_found": sorted(wanted - set(monitors)) if wanted is not None else [],
     }
 
 
@@ -207,3 +258,31 @@ def delete_monitor_tag(tag: MonitorTag ,monitor_id:int=Path(...),  cur_user: API
         return msg
     
     raise HTTPException(404, {"message": "Monitor not found !"})
+
+
+@router.get("/{monitor_id}/traceroute", description=(
+    "The latest traceroute from this Kuma's network to the monitor's host. "
+    "fresh=true traces it now and waits for the result (up to about a minute)."))
+def monitor_traceroute(monitor_id: int = Path(...), fresh: bool = False,
+                       cur_user: API = Depends(get_current_user)):
+    try:
+        monitors = _monitor_list(cur_user['api'])
+    except KumaTimeout as e:
+        logging.fatal(e)
+        raise HTTPException(504, {"error": "Uptime Kuma did not send the monitor list in time, try again"})
+    monitor = monitors.get(monitor_id)
+    if monitor is None:
+        raise HTTPException(404, {"message": "Monitor not found !"})
+    host = monitor_host(monitor)
+    if host is None:
+        raise HTTPException(422, {"message": "This monitor has no host to trace"})
+    if fresh:
+        if settings.TRACEROUTE_INTERVAL <= 0:
+            raise HTTPException(503, {"error": "Traceroutes are off (TRACEROUTE_INTERVAL=0)"})
+        try:
+            tracer.trace_now(host)
+        except TimeoutError as e:
+            raise HTTPException(504, {"error": str(e)})
+    elif tracer.latest(host) is None:
+        tracer.refresh([host])
+    return _trace_entry(monitor_id, monitor, host)

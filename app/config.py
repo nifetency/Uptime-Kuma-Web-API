@@ -44,6 +44,16 @@ class Settings(BaseSettings):
     KUMA_RECONNECT_BACKOFF: float = float(os.environ.get("KUMA_RECONNECT_BACKOFF", 1))
     KUMA_RECONNECT_BACKOFF_MAX: float = float(os.environ.get("KUMA_RECONNECT_BACKOFF_MAX", 30))
 
+    # Traceroutes to the monitors' hosts (utils/traceroute.py, GET
+    # /monitors/traceroutes): a host is traced again when its last trace is
+    # older than TRACEROUTE_INTERVAL seconds (0 turns traceroutes off), with
+    # at most TRACEROUTE_CONCURRENCY at once, up to TRACEROUTE_MAX_HOPS hops,
+    # waiting TRACEROUTE_WAIT seconds for each hop's answer.
+    TRACEROUTE_INTERVAL: float = float(os.environ.get("TRACEROUTE_INTERVAL", 300))
+    TRACEROUTE_CONCURRENCY: int = int(os.environ.get("TRACEROUTE_CONCURRENCY", 4))
+    TRACEROUTE_MAX_HOPS: int = int(os.environ.get("TRACEROUTE_MAX_HOPS", 30))
+    TRACEROUTE_WAIT: int = int(os.environ.get("TRACEROUTE_WAIT", 2))
+
     class Config:
         case_sensitive = True
         env_file = ".env"
