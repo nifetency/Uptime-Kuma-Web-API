@@ -59,7 +59,18 @@ def _histories(event_data: dict) -> Dict[int, List[dict]]:
     overwrite set (after login, or when it restarts the monitor); later lists
     without it add to the last one."""
     out: Dict[int, List[dict]] = {}
-    for entry in list(event_data.get(Event.HEARTBEAT_LIST) or []):
+    pushed = event_data.get(Event.HEARTBEAT_LIST) or []
+    if isinstance(pushed, dict):
+        # uptime_kuma_api 1.x: monitor id -> its beats, live ones included. It
+        # appends a later list as one item, so nested lists are flattened.
+        for mid, rows in list(pushed.items()):
+            flat: List[dict] = []
+            for r in list(rows or []):
+                flat.extend(r if isinstance(r, list) else [r])
+            out[int(mid)] = flat
+        return out
+    # uptime_kuma_api 0.x: one entry per list Kuma sent.
+    for entry in list(pushed):
         mid = int(entry["id"])
         rows = list(entry.get("data") or [])
         if entry.get("bool") or mid not in out:
