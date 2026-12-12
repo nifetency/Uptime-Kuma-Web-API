@@ -72,7 +72,7 @@ class FakeKuma:
             cls.logging_in -= 1
         return {"ok": True}
 
-    def __init__(self, url):
+    def __init__(self, url, timeout=10):
         from uptime_kuma_api import Event
 
         self.sio = FakeSio()
@@ -193,7 +193,7 @@ def test_slow_kuma_calls_run_side_by_side(server, pool):
     took = time.monotonic() - start
 
     assert [s for s, _ in results] == [200, 200, 200]
-    assert results[1][1] == {"monitor_beats": [{"monitor_id": 2, "status": 1}]}
+    assert results[1][1] == {"monitor_beats": [{"monitor_id": 2, "status": True, "status_code": 1}]}
     # Side by side: about one call's time, not three.
     assert took < 2 * KUMA_CALL, took
 
