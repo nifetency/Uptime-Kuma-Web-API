@@ -137,6 +137,9 @@ The API provides comprehensive endpoint documentation through interactive Swagge
 - `GET /monitors/beats` - Recent beats of every monitor in one request
 - `GET /monitors/traceroutes` - The latest traceroute from this Kuma's network to each monitor's host
 - `GET /monitors/{id}/traceroute?fresh=true` - Trace one monitor's host now
+- `GET /notifications/`, `GET /notifications/{id}` - Notifications (email, webhook, ...), secrets shown as `********`
+- `POST /notifications/` - Add one: `{"name", "type", ...the provider's fields}`; `isDefault` and `applyExisting` are off unless sent
+- `PATCH /notifications/{id}`, `DELETE /notifications/{id}`, `POST /notifications/{id}/test` - Change (only the fields sent; `********` keeps the stored secret), delete, send a test message
 
 ### Traceroutes
 

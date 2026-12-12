@@ -16,6 +16,7 @@ from routers import (
     user,
     settings,
     maintenance,
+    notification,
 )
 from config import settings as app_settings, logger
 from app_setup import initialize_app
@@ -48,6 +49,7 @@ app.include_router(monitor.router, prefix="/monitors", tags=["Monitor"])
 app.include_router(statuspage.router, prefix="/statuspages", tags=["Status Page"])
 app.include_router(maintenance.router, prefix="/maintenance", tags=["Maintenance"])
 app.include_router(tags.router, prefix="/tags", tags=["Tags"])
+app.include_router(notification.router, prefix="/notifications", tags=["Notifications"])
 app.include_router(cert.router, prefix="/cert_info", tags=["Certification Info"])
 app.include_router(info.router, prefix="/info", tags=["Informations"])
 app.include_router(ping.router, prefix="/ping", tags=["Ping Average"])
