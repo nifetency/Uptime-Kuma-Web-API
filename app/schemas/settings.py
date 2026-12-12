@@ -72,3 +72,7 @@ class Backup(BaseModel):
     notificationList: Optional[List[NotificationListItem]]
     monitorList: Optional[List[MonitorListItem]]
     proxyList: Optional[List]
+
+class Retention(BaseModel):
+    """How long Uptime Kuma keeps check history, in days; 0 keeps it forever."""
+    keepDataPeriodDays: int
