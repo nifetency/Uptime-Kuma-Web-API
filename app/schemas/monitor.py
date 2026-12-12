@@ -34,6 +34,11 @@ class Monitor(BaseModel):
     # KEYWORD
     keyword: Optional[str] = None
 
+    # Seconds before a check with no complete response fails. Uptime Kuma 1.23
+    # and later store it; older ones time out at 80% of the interval and the
+    # value is dropped for them (routers/monitor.py).
+    timeout: Optional[float] = None
+
     # DNS PING STEAM MQTT
     hostname: Optional[str] = None
 

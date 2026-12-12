@@ -1,5 +1,7 @@
 from typing import Optional
 
+from packaging.version import parse as parse_version
+
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from uptime_kuma_api import Event, UptimeKumaApi, UptimeKumaException
 
@@ -121,11 +123,28 @@ def get_monitor(monitor_id:int=Path(...) , cur_user: API = Depends(get_current_u
     raise HTTPException(404, {"message": "Monitor not found !"})
 
 
+# Uptime Kuma added a monitor timeout in 1.23; older versions time out at 80%
+# of the interval and have no field for it.
+TIMEOUT_SINCE = "1.23.0"
+
+
+def supports_timeout(api) -> bool:
+    try:
+        return parse_version(str(api.version)) >= parse_version(TIMEOUT_SINCE)
+    except Exception:
+        return False
+
+
 @router.post("", description="Create a Monitor")
 def create_monitor(monitor: Monitor,cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
+    data = monitor.dict()
+    # add_monitor has no timeout argument: it is set by an edit right after.
+    timeout = data.pop("timeout", None)
     try:
-        resp = api.add_monitor(**monitor.dict())
+        resp = api.add_monitor(**data)
+        if timeout and supports_timeout(api) and resp.get("monitorID"):
+            api.edit_monitor(id_=resp["monitorID"], timeout=timeout)
     except TypeError as e:
         logging.error(e)
         raise HTTPException(422, str(e) )
@@ -139,7 +158,10 @@ def create_monitor(monitor: Monitor,cur_user: API = Depends(get_current_user)):
 def update_monitor(monitor: MonitorUpdate,monitor_id:int=Path(...) ,cur_user: API = Depends(get_current_user)):
     api: UptimeKumaApi = cur_user['api']
     try:
-        resp = api.edit_monitor(id_=monitor_id, **monitor.dict(exclude_unset=True))
+        data = monitor.dict(exclude_unset=True)
+        if "timeout" in data and not supports_timeout(api):
+            data.pop("timeout")
+        resp = api.edit_monitor(id_=monitor_id, **data)
     except UptimeKumaException as e:
         logging.info(e)
         raise HTTPException(404, {"message": "Monitor not found !"})
